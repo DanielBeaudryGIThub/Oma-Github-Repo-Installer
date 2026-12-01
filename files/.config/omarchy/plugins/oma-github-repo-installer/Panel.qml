@@ -5,20 +5,20 @@ import Quickshell.Io
 import qs.Commons
 import qs.Ui
 
-// Zen GitHub Update — a rabbit in the bar for your GitHub checkouts.
+// Oma-Github-Repo-Installer — a rabbit in the bar for your GitHub checkouts.
 //
 // The widget auto-discovers every top-level git repo under $HOME whose origin
-// is on github.com (via the `zen-gh` helper), shows their current version and
+// is on github.com (via the `oma-gh` helper), shows their current version and
 // how far behind upstream they are, and lets you update or forget each one.
 // Paste a GitHub URL (or owner/repo) to clone and start tracking a new project.
 Panel {
   id: root
-  moduleName: "github-update"
-  ipcTarget: "github-update"
+  moduleName: "oma-github-repo-installer"
+  ipcTarget: "oma-github-repo-installer"
   manageIpc: false
 
   // The installed plugin's own folder, used to read its manifest version.
-  readonly property string pluginId: "github-update"
+  readonly property string pluginId: "oma-github-repo-installer"
   readonly property string manifestPath:
     (Quickshell.env("HOME") || "") + "/.config/omarchy/plugins/" + pluginId + "/manifest.json"
 
@@ -69,6 +69,15 @@ Panel {
   property bool confirmUninstallOpen: false
   property var pendingUninstall: null
 
+  // Saved option: stash a dirty checkout before updating, then restore it.
+  property bool stashChanges: false
+
+  // This plugin's own release check (shown as a "new version" line).
+  property string latestVersion: ""
+  property string latestUrl: ""
+  property bool selfUpdateAvailable: false
+  property double lastSelfCheckAt: 0
+
   // The already-installed project the install field would duplicate, if any.
   readonly property var installDuplicate: installedDuplicate(addField.text)
 
@@ -77,6 +86,17 @@ Panel {
     for (var i = 0; i < apps.length; i++) if (Number(apps[i].behind) > 0) n++
     return n
   }
+
+  readonly property int dirtyCount: {
+    var n = 0
+    for (var i = 0; i < apps.length; i++) if (apps[i].dirty === true) n++
+    return n
+  }
+
+  readonly property string updateLabel:
+    updateCount === 0
+      ? "up to date"
+      : updateCount + " new version" + (updateCount === 1 ? "" : "s") + " available"
 
   readonly property var filteredApps: {
     var q = String(filterText).toLowerCase()
@@ -118,12 +138,29 @@ Panel {
     return "'" + String(value).replace(/'/g, "'\\''") + "'"
   }
 
+  function loadOptions() {
+    optionsLoad.command = ["oma-gh", "get-option", "stash"]
+    optionsLoad.running = true
+  }
+
+  function setStash(value) {
+    root.stashChanges = value
+    optionsSave.command = ["oma-gh", "set-option", "stash", value ? "1" : "0"]
+    optionsSave.running = true
+  }
+
+  // Check the plugin's own latest GitHub release, at most once an hour.
+  function checkSelfUpdate() {
+    if (Date.now() - root.lastSelfCheckAt < 60 * 60 * 1000) return
+    selfCheck.running = true
+  }
+
   function refresh(fetch) {
     loading = true
     statusText = ""
     scan.command = fetch
-      ? ["zen-gh", "list-json", "--fetch", "--sync-menu", "--sync-launchers"]
-      : ["zen-gh", "list-json", "--sync-menu", "--sync-launchers"]
+      ? ["oma-gh", "list-json", "--fetch", "--sync-menu", "--sync-launchers"]
+      : ["oma-gh", "list-json", "--sync-menu", "--sync-launchers"]
     scan.running = true
   }
 
@@ -142,7 +179,7 @@ Panel {
   function launchApp(app) {
     if (!app) return
     if (bar && typeof bar.run === "function")
-      bar.run("zen-gh launch " + shellQuote(app.name))
+      bar.run("oma-gh launch " + shellQuote(app.name))
     statusText = (app.kind === "plugin" ? "Opening " : "Launching ") + displayName(app) + "…"
   }
 
@@ -159,7 +196,7 @@ Panel {
       statusText = displayName(dup) + " is already installed"
       return
     }
-    runInTerminal("zen-gh add " + shellQuote(value))
+    runInTerminal("oma-gh add " + shellQuote(value))
     addField.text = ""
     statusText = "Cloning " + value + "…"
     close()
@@ -171,14 +208,17 @@ Panel {
     return list[Math.max(0, Math.min(selectedIndex, list.length - 1))]
   }
 
+  // A dirty checkout is stashed and restored automatically when the user
+  // clicks its update button; the global toggle covers Update all.
   function updateApp(app) {
     if (!app) return
-    runInTerminal("zen-gh update " + shellQuote(app.name))
-    statusText = "Updating " + displayName(app) + "…"
+    var stash = root.stashChanges || app.dirty === true
+    runInTerminal("oma-gh update " + (stash ? "--stash " : "") + shellQuote(app.name))
+    statusText = "Updating " + displayName(app) + (app.dirty === true ? " (keeping local changes)…" : "…")
     close()
   }
 
-  // Update every tracked app that is actually behind. `zen-gh update-all`
+  // Update every tracked app that is actually behind. `oma-gh update-all`
   // skips checkouts already at their upstream, so up-to-date apps are never
   // pulled or rebuilt.
   function updateAll() {
@@ -186,8 +226,8 @@ Panel {
       statusText = "Everything is up to date"
       return
     }
-    runInTerminal("zen-gh update-all")
-    statusText = "Updating " + root.updateCount + " app(s)…"
+    runInTerminal("oma-gh update-all" + (root.stashChanges ? " --stash" : ""))
+    statusText = "Updating " + root.updateCount + " repo(s)…"
     close()
   }
 
@@ -208,7 +248,7 @@ Panel {
 
   function uninstallApp(app) {
     if (!app) return
-    runInTerminal("zen-gh uninstall --yes " + shellQuote(app.name))
+    runInTerminal("oma-gh uninstall --yes " + shellQuote(app.name))
     statusText = "Uninstalling " + displayName(app) + "…"
     close()
   }
@@ -233,22 +273,30 @@ Panel {
   onOpenedChanged: if (opened) {
     selectedIndex = 0
     refresh(true)
+    checkSelfUpdate()
     Qt.callLater(function() { if (search) search.forceActiveFocus() })
   }
 
-  Component.onCompleted: refresh(true)
+  Component.onCompleted: {
+    refresh(true)
+    loadOptions()
+    checkSelfUpdate()
+  }
 
   Timer {
     id: autoCheck
     interval: 60 * 60 * 1000
     running: true
     repeat: true
-    onTriggered: root.refresh(true)
+    onTriggered: {
+      root.refresh(true)
+      root.checkSelfUpdate()
+    }
   }
 
   Process {
     id: scan
-    command: ["zen-gh", "list-json"]
+    command: ["oma-gh", "list-json"]
     stdout: StdioCollector {
       id: scanOut
       waitForEnd: true
@@ -264,6 +312,37 @@ Panel {
         root.statusText = "Scan failed"
       }
       if (root.selectedIndex >= root.filteredApps.length) root.selectedIndex = 0
+    }
+  }
+
+  Process {
+    id: optionsLoad
+    command: ["oma-gh", "get-option", "stash"]
+    stdout: StdioCollector { id: optionsOut; waitForEnd: true }
+    onExited: root.stashChanges = String(optionsOut.text || "").trim() === "1"
+  }
+
+  Process {
+    id: optionsSave
+    command: ["oma-gh", "set-option", "stash", "0"]
+  }
+
+  Process {
+    id: selfCheck
+    command: ["oma-gh", "self-check"]
+    stdout: StdioCollector { id: selfCheckOut; waitForEnd: true }
+    onExited: function() {
+      root.lastSelfCheckAt = Date.now()
+      var raw = String(selfCheckOut.text || "").trim()
+      try {
+        var info = JSON.parse(raw)
+        root.selfUpdateAvailable = info && info.available === true
+        root.latestVersion = String((info && info.latest) || "")
+        root.latestUrl = String((info && info.url) ||
+          "https://github.com/DanielBeaudryGIThub/Oma-Github-Repo-Installer/releases/latest")
+      } catch (e) {
+        root.selfUpdateAvailable = false
+      }
     }
   }
 
@@ -285,8 +364,8 @@ Panel {
     active: root.updateCount > 0
     activeColor: root.updateGreen
     tooltipText: root.updateCount > 0
-      ? "GitHub apps · " + root.updateCount + " to update"
-      : "GitHub apps"
+      ? "GitHub repos · " + root.updateCount + " new version(s) available"
+      : "GitHub repos"
     onPressed: function(buttonCode) {
       if (buttonCode === Qt.LeftButton) root.toggle()
       else if (buttonCode === Qt.RightButton) root.refresh(true)
@@ -331,15 +410,25 @@ Panel {
           // ------------------------------------------------------------- header
           Item {
             width: parent.width
+            // A little breathing room above/below so the title and buttons
+            // never sit flush against the panel edge or each other.
             implicitHeight: Math.max(headerLeft.implicitHeight, headerActions.implicitHeight)
+              + Style.spacing.sm
 
             Row {
               id: headerLeft
               anchors.left: parent.left
+              anchors.leftMargin: Style.spacing.sm
+              // Stop the left group before the action buttons instead of
+              // letting a long title run underneath them.
+              anchors.right: headerActions.left
+              anchors.rightMargin: Style.spacing.md
               anchors.verticalCenter: parent.verticalCenter
               spacing: Style.spacing.sm
+              clip: true
 
               Text {
+                id: headerGlyph
                 text: root.glyphGithub
                 color: root.foreground
                 font.family: root.fontFamily
@@ -349,22 +438,29 @@ Panel {
 
               Column {
                 anchors.verticalCenter: parent.verticalCenter
-                spacing: 0
+                // Bound the text column to the space left over after the
+                // glyph and the gap, so both lines can elide cleanly.
+                width: Math.max(0, headerLeft.width - headerGlyph.width - headerLeft.spacing)
+                spacing: Style.spacing.xxs
                 Text {
-                  text: "GitHub Update"
+                  width: parent.width
+                  text: "Oma-Github-Repo-Installer"
                   color: root.foreground
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.subtitle
                   font.bold: true
+                  elide: Text.ElideRight
                 }
                 Text {
+                  width: parent.width
                   text: root.loading
                     ? "Scanning…"
                     : (root.version !== "" ? "v" + root.version + " · " : "")
-                      + (root.apps.length + " tracked · " + root.updateCount + " to update")
+                      + (root.apps.length + " tracked · " + root.updateLabel)
                   color: root.dim
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.caption
+                  elide: Text.ElideRight
                 }
               }
             }
@@ -372,6 +468,7 @@ Panel {
             Row {
               id: headerActions
               anchors.right: parent.right
+              anchors.rightMargin: Style.spacing.sm
               anchors.verticalCenter: parent.verticalCenter
               spacing: Style.spacing.sm
 
@@ -394,13 +491,46 @@ Panel {
                 id: refreshButton
                 iconText: root.glyphRefresh
                 tooltipText: root.updateCount > 0
-                  ? root.updateCount + " update(s) available — click to check again (online)"
+                  ? root.updateCount + " new version(s) available — click to check again (online)"
                   : "Check for updates (online fetch)"
                 foreground: root.updateCount > 0 ? root.accent : root.foreground
                 fontFamily: root.fontFamily
                 enabled: !root.loading
                 onClicked: root.refresh(true)
               }
+            }
+          }
+
+          // ---------------------------------- dirty worktree safe updates option
+          Button {
+            id: dirtySafeButton
+            width: parent.width
+            text: "Dirty worktree safe updates: " + (root.stashChanges ? "ON" : "OFF")
+            tooltipText: root.stashChanges
+              ? "On — local changes are stashed and restored around every update"
+              : "Off — updates skip checkouts with local changes; a single-repo update still keeps them"
+            foreground: root.stashChanges ? root.updateGreen : root.dim
+            accent: root.stashChanges ? root.updateGreen : root.accent
+            fontFamily: root.fontFamily
+            fontSize: Style.font.bodySmall
+            onClicked: root.setStash(!root.stashChanges)
+          }
+
+          // ------------------------------------------------ own release notice
+          Text {
+            visible: root.selfUpdateAvailable && root.latestVersion !== ""
+            width: parent.width
+            text: "↑ New version v" + root.latestVersion + " available — open Releases"
+            color: root.updateGreen
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.bodySmall
+            font.bold: true
+            wrapMode: Text.WordWrap
+
+            MouseArea {
+              anchors.fill: parent
+              cursorShape: Qt.PointingHandCursor
+              onClicked: Qt.openUrlExternally(root.latestUrl)
             }
           }
 
@@ -485,6 +615,7 @@ Panel {
                 readonly property bool selected: index === root.selectedIndex
                 readonly property int behind: Number(modelData.behind) > 0 ? Number(modelData.behind) : 0
                 readonly property bool linked: modelData.linked === true
+                readonly property bool dirty: modelData.dirty === true
                 readonly property bool launchable: String(modelData.launch || "") !== ""
                 readonly property string sourcePath: String(modelData.path || "").replace(/^\/home\/[^\/]+/, "~")
                 readonly property var defaults: modelData.defaults || []
@@ -575,6 +706,23 @@ Panel {
                     anchors.verticalCenter: parent.verticalCenter
 
                     Text {
+                      visible: row.dirty
+                      text: "local changes"
+                      color: root.urgent
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.caption
+                      anchors.verticalCenter: parent.verticalCenter
+
+                      MouseArea {
+                        anchors.fill: parent
+                        anchors.margins: -Style.spacing.xxs
+                        hoverEnabled: true
+                        ToolTip.visible: containsMouse
+                        ToolTip.text: "Uncommitted changes: updates stash and restore them"
+                      }
+                    }
+
+                    Text {
                       visible: row.defaults.length > 0
                       text: root.glyphDefault
                       color: root.accent
@@ -654,6 +802,7 @@ Panel {
                       iconText: root.glyphDownload
                       tooltipText: row.behind > 0
                         ? "Update " + row.modelData.name + " (" + row.behind + " behind)"
+                          + (row.dirty ? " — local changes kept" : "")
                         : (row.linked
                           ? "Reinstall " + root.displayName(row.modelData) + " from " + row.sourcePath
                           : row.modelData.name + " is up to date")
@@ -691,6 +840,7 @@ Panel {
           Text {
             width: parent.width
             text: "▶ launch · Enter update · X uninstall · click opens GitHub · right-click updates"
+              + (root.dirtyCount > 0 ? " · " + root.dirtyCount + " with local changes" : "")
             color: Qt.darker(root.foreground, 2.0)
             font.family: root.fontFamily
             font.pixelSize: Style.font.caption

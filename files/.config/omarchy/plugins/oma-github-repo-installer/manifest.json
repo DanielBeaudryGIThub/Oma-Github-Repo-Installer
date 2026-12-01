@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "id": "oma-github-repo-installer",
+  "name": "Oma-Github-Repo-Installer",
+  "version": "2.0.0",
+  "author": "DanielBeaudryGIThub",
+  "license": "MIT",
+  "description": "A rabbit in the bar: auto-discovers your local GitHub checkouts, tracks their versions, safely updates them (stashing local edits on request), and installs new projects from a URL. Warns when a newer release of itself is available.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "activation": "on-demand",
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Oma-Github-Repo-Installer",
+    "description": "Track, install and update GitHub repos, with safe updates for dirty checkouts.",
+    "category": "System",
+    "aliases": [
+      "oma",
+      "github",
+      "repos",
+      "installer",
+      "github-update",
+      "oma github repo installer"
+    ],
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

@@ -1,36 +1,42 @@
 #!/usr/bin/env bash
-# zen-gh - discover, track, install and update GitHub projects for the
-# "Zen GitHub Update" Omarchy bar widget.
+# oma-gh - discover, track, install and update GitHub projects for the
+# "Oma-Github-Repo-Installer" Omarchy bar widget.
 #
 # It manages two kinds of thing:
 #   app     a top-level git checkout under $HOME with a github.com origin
 #   plugin  a checkout under ~/.config/omarchy/plugins (an Omarchy shell plugin)
 #
-#   zen-gh list-json [--fetch] [--sync-menu]  one JSON array of tracked apps
+#   oma-gh list-json [--fetch] [--sync-menu]  one JSON array of tracked apps
 #                     [--sync-launchers]      (--sync-launchers also makes sure
 #                                             every app has a launcher entry)
-#   zen-gh add <url|owner/repo>               clone/install a new GitHub project
-#   zen-gh update <name|id>                   pull (+build/rescan) one project
-#   zen-gh update-all                         update every project that is behind
-#   zen-gh install <name|id>                  (re)run a checkout's install steps
-#   zen-gh defaults <name|id>                 show Omarchy defaults an app holds
-#   zen-gh remove <name|id>                   deactivate its Omarchy defaults
-#   zen-gh uninstall <name|id> [--yes]        undo the install: revert the config
+#   oma-gh add <url|owner/repo>               clone/install a new GitHub project
+#   oma-gh update [--stash] <name|id>         pull (+build/rescan) one project;
+#                                             --stash saves local edits and
+#                                             restores them after the update
+#   oma-gh update-all [--stash]               update every project that is behind
+#   oma-gh self-check                         JSON: current/latest/available for
+#                                             this plugin's own GitHub release
+#   oma-gh get-option <key>                   read a saved option (e.g. stash)
+#   oma-gh set-option <key> <value>           save an option
+#   oma-gh install <name|id>                  (re)run a checkout's install steps
+#   oma-gh defaults <name|id>                 show Omarchy defaults an app holds
+#   oma-gh remove <name|id>                   deactivate its Omarchy defaults
+#   oma-gh uninstall <name|id> [--yes]        undo the install: revert the config
 #                                             it changed, then drop its defaults,
 #                                             .desktop, checkout and menu row
-#   zen-gh ignore <name>                      forget (hide) an app; files kept
+#   oma-gh ignore <name>                      forget (hide) an app; files kept
 #                                             (its menu row is dropped)
-#   zen-gh unignore <name>                    stop hiding an app
-#   zen-gh link <name> <folder>               point a tracked name at the folder
+#   oma-gh unignore <name>                    stop hiding an app
+#   oma-gh link <name> <folder>               point a tracked name at the folder
 #                                             that holds its source (used by
 #                                             update/install, shown as its path)
-#   zen-gh unlink <name>                      drop that link
-#   zen-gh links                              list linked folders
-#   zen-gh launcher <name|id>                 (re)register an app's built binary
+#   oma-gh unlink <name>                      drop that link
+#   oma-gh links                              list linked folders
+#   oma-gh launcher <name|id>                 (re)register an app's built binary
 #                                             as a launcher entry
-#   zen-gh launch <name|id>                   launch an app (ensuring its entry
+#   oma-gh launch <name|id>                   launch an app (ensuring its entry
 #                                             exists first) or open a plugin
-#   zen-gh sync-menu                          add a menu row for anything missing
+#   oma-gh sync-menu                          add a menu row for anything missing
 #                                             and prune rows for things removed
 #                                             by other tools
 #
@@ -44,12 +50,14 @@
 set -uo pipefail
 
 HOME_DIR="${HOME:?HOME is not set}"
-STATE_DIR="$HOME_DIR/.config/omarchy/github-update"
+STATE_DIR="$HOME_DIR/.config/omarchy/oma-github-repo-installer"
 IGNORE_FILE="$STATE_DIR/ignored"
 LINKS_FILE="$STATE_DIR/links"
 PLUGINS_DIR="$HOME_DIR/.config/omarchy/plugins"
 MENU_FILE="$HOME_DIR/.config/omarchy/extensions/omarchy-menu.jsonc"
-SELF_ID="github-update"
+SELF_ID="oma-github-repo-installer"
+REPO="${OMA_GH_REPO:-DanielBeaudryGIThub/Oma-Github-Repo-Installer}"
+SETTINGS_FILE="$STATE_DIR/settings"
 
 APP_ICON=$'\U000f01da'
 PLUGIN_ICON=$'\U000f0431'
@@ -60,7 +68,11 @@ mkdir -p "$STATE_DIR"
 [ -f "$IGNORE_FILE" ] || : >"$IGNORE_FILE"
 
 say() { printf '%s\n' "$*" >&2; }
-die() { say "zen-gh: $*"; exit 1; }
+die() { say "oma-gh: $*"; exit 1; }
+
+# 1.x environment names keep working.
+OMA_GH_YES="${OMA_GH_YES:-${ZENGH_YES:-}}"
+OMA_GH_WATCH="${OMA_GH_WATCH:-${ZENGH_WATCH:-}}"
 
 # git@github.com:owner/repo.git -> owner/repo  (also https/ssh forms; a plain
 # "owner/repo" or "owner/repo.git" is accepted as-is with the suffix dropped)
@@ -185,6 +197,46 @@ behind_count() {
   fi
   [ -n "$b" ] || b=0
   printf '%s' "$b"
+}
+
+# A checkout with uncommitted (or untracked) work. Updating one blindly would
+# either fail half way or bury the developer's edits, so callers check first.
+is_dirty() {
+  [ -n "$(git -C "$1" status --porcelain 2>/dev/null)" ]
+}
+
+# Persistent panel/CLI options, one key=value per line.
+option_get() {
+  local key="$1" val=""
+  [ -f "$SETTINGS_FILE" ] && val="$(sed -n "s/^$key=//p" "$SETTINGS_FILE" | tail -n1)"
+  printf '%s' "$val"
+}
+
+option_set() {
+  local key="$1" value="$2" tmp
+  mkdir -p "$STATE_DIR"
+  tmp="$SETTINGS_FILE.tmp.$$"
+  { [ -f "$SETTINGS_FILE" ] && grep -v "^$key=" "$SETTINGS_FILE" || true
+    printf '%s=%s\n' "$key" "$value"
+  } >"$tmp"
+  mv "$tmp" "$SETTINGS_FILE"
+}
+
+pop_stash() {
+  local dir="$1" name="$2" out
+  [ -n "$dir" ] || return 0
+  if out="$(git -C "$dir" stash pop 2>&1)"; then
+    say "  restored local changes"
+    return 0
+  fi
+  # A conflicted pop leaves conflict markers in the working tree. Put it back
+  # to the freshly pulled commit and keep the stash intact: the edits are still
+  # recoverable, and the checkout is never left half-merged.
+  git -C "$dir" reset --hard -q HEAD 2>/dev/null ||
+    git -C "$dir" checkout -f -q -- . 2>/dev/null || true
+  say "!! could not restore local changes for $name; the tree was reset to upstream"
+  say "   your edits are kept in the stash: git -C '$dir' stash list"
+  say "   apply them by hand:              git -C '$dir' stash pop"
 }
 
 build_tool() {
@@ -590,7 +642,7 @@ for ln in lines:
         seen_try = True
     elif s.startswith("Icon="):
         res.append("Icon=" + (icon or s[5:].strip()))
-    elif s.startswith("X-ZenGithubUpdate="):
+    elif s.startswith("X-OmaGithubRepoInstaller="):
         continue
     else:
         res.append(ln)
@@ -600,7 +652,7 @@ if not seen_try:
     res.append("TryExec=" + binp)
 if icon and not any(r.startswith("Icon=") for r in res):
     res.append("Icon=" + icon)
-res.append("X-ZenGithubUpdate=true")
+res.append("X-OmaGithubRepoInstaller=true")
 open(out, "w").write("\n".join(res).rstrip("\n") + "\n")
 PY
   command -v update-desktop-database >/dev/null 2>&1 &&
@@ -794,9 +846,9 @@ desktop_ids_for() {
 
 # Candidate desktop ids on stdin -> mime types they are the default for.
 mime_defaults_query() {
-  ZENGH_IDS="$(cat)" python3 - "$HOME_DIR/.config/mimeapps.list" <<'PY'
+  OMA_GH_IDS="$(cat)" python3 - "$HOME_DIR/.config/mimeapps.list" <<'PY'
 import os, sys
-ids = {a.strip().lower() for a in os.environ.get("ZENGH_IDS", "").splitlines() if a.strip()}
+ids = {a.strip().lower() for a in os.environ.get("OMA_GH_IDS", "").splitlines() if a.strip()}
 if not ids:
     sys.exit(0)
 try:
@@ -820,9 +872,9 @@ PY
 # Candidate desktop ids on stdin -> drop them from Default Applications and
 # Added Associations in mimeapps.list (backed up first).  Prints lines changed.
 mime_defaults_strip() {
-  ZENGH_IDS="$(cat)" python3 - "$HOME_DIR/.config/mimeapps.list" <<'PY'
+  OMA_GH_IDS="$(cat)" python3 - "$HOME_DIR/.config/mimeapps.list" <<'PY'
 import os, sys, shutil
-ids = {a.strip().lower() for a in os.environ.get("ZENGH_IDS", "").splitlines() if a.strip()}
+ids = {a.strip().lower() for a in os.environ.get("OMA_GH_IDS", "").splitlines() if a.strip()}
 path = sys.argv[1]
 if not ids or not os.path.exists(path):
     print(0)
@@ -847,7 +899,7 @@ for ln in lines:
             continue
     out.append(ln)
 if n:
-    shutil.copyfile(path, path + ".github-update.bak")
+    shutil.copyfile(path, path + ".oma-github-repo-installer.bak")
     open(path, "w").write("\n".join(out))
 print(n)
 PY
@@ -926,7 +978,7 @@ TXN_ROOT="$STATE_DIR/transactions"
 
 # "<full|light> <path relative to $HOME>".  "full" roots are copied so a modified
 # or deleted file can be restored; "light" roots only track add/remove (binaries
-# are not copied).  Extra roots can be added with ZENGH_WATCH (colon separated).
+# are not copied).  Extra roots can be added with OMA_GH_WATCH (colon separated).
 snapshot_roots() {
   cat <<'EOF'
 full .config/hypr
@@ -943,8 +995,8 @@ light .local/bin
 light .cargo/bin
 light .local/share/icons
 EOF
-  [ -n "${ZENGH_WATCH:-}" ] || return 0
-  printf '%s\n' "$ZENGH_WATCH" | tr ':' '\n' | while IFS= read -r p; do
+  [ -n "${OMA_GH_WATCH:-}" ] || return 0
+  printf '%s\n' "$OMA_GH_WATCH" | tr ':' '\n' | while IFS= read -r p; do
     [ -n "$p" ] || continue
     case "$p" in
       "$HOME_DIR"/*) printf 'full %s\n' "${p#"$HOME_DIR"/}" ;;
@@ -1103,7 +1155,7 @@ elif cmd == "revert":
                 dst = os.path.join(home, k)
                 try:
                     if os.path.islink(dst) or os.path.isfile(dst):
-                        shutil.copy2(dst, dst + ".github-update.revert.bak")
+                        shutil.copy2(dst, dst + ".oma-github-repo-installer.revert.bak")
                 except OSError:
                     pass
                 restore(src, dst)
@@ -1111,7 +1163,7 @@ elif cmd == "revert":
         elif cur != post[k]["h"]:
             print("kept    " + k + " (changed since install)")
 else:
-    sys.stderr.write("zen-gh: bad snapshot command: %s\n" % cmd)
+    sys.stderr.write("oma-gh: bad snapshot command: %s\n" % cmd)
     sys.exit(2)
 PY
 }
@@ -1163,98 +1215,163 @@ menu_has_key() {
   [ -f "$MENU_FILE" ] && grep -qF "\"$1\":" "$MENU_FILE"
 }
 
-# Add or replace the update.githubapps.<key> row. Comma-safe: the row before the
-# closing brace is always given a trailing comma first, and the new row is
-# inserted last without one. Prints 1 when the row was written.
-add_menu_row() {
-  python3 - "$MENU_FILE" "$1" "$2" "$3" "$4" "$5" <<'PY'
-import sys, os, json, re
-path, key, label, description, action, icon = sys.argv[1:7]
-try:
-    text = open(path).read()
-except OSError:
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    text = "{\n}\n"
-lines = text.split("\n")
-line_re = re.compile(r'^\s*"((?:[^"\\]|\\.)+)"\s*:')
-out = []
-for ln in lines:
-    m = line_re.match(ln)
-    if m and m.group(1) == key:
-        continue
-    out.append(ln)
-close = None
-for i in range(len(out) - 1, -1, -1):
-    if out[i].strip() == "}":
-        close = i
-        break
-value = json.dumps(
-    {"icon": icon, "label": label, "description": description, "action": action},
-    ensure_ascii=False,
-)
-if close is None:
-    out.append(f'  "{key}": {value}')
-    out.append("}")
-else:
-    # Make sure the previous last entry ends with a comma so the new one is valid.
-    for i in range(close - 1, -1, -1):
-        s = out[i].strip()
-        if s == "" or s.startswith("//") or s in ("{", "[") or out[i].rstrip().endswith("{") or out[i].rstrip().endswith("["):
+# One block-aware editor for the Omarchy menu. Rows can be pretty-printed over
+# several lines, so line-based edits would orphan a block's tail; this collects
+# complete top-level objects and re-emits valid JSON. `mode` is add|remove|prune.
+menu_edit() {
+  python3 - "$MENU_FILE" "$@" <<'PY'
+import json, os, re, shutil, sys, time
+
+path, mode, *args = sys.argv[1:]
+key_re = re.compile(r'^  "((?:[^"\\]|\\.)+)"\s*:')
+
+def delta(line):
+    s = re.sub(r'"(?:\\.|[^"\\])*"', '""', line)
+    return s.count("{") + s.count("[") - s.count("}") - s.count("]")
+
+def load_blocks():
+    try:
+        lines = open(path).read().split("\n")
+    except OSError:
+        lines = ["{", "}"]
+    clean, i = [], 0
+    while i < len(lines):
+        ln = lines[i]
+        m = key_re.match(ln)
+        if m and "{" in ln[m.end():] and delta(ln) == 0:
+            clean.append(ln.rstrip().rstrip(","))
+            i += 1
+            while i < len(lines):
+                nxt = lines[i]
+                if key_re.match(nxt) or nxt.strip() in ("}", "{"):
+                    break
+                i += 1
             continue
-        if not out[i].rstrip().endswith(","):
-            out[i] = out[i].rstrip() + ","
-        break
-    out.insert(close, f'  "{key}": {value}')
-open(path, "w").write("\n".join(out))
-print(1)
+        clean.append(ln)
+        i += 1
+    start = next((i for i, l in enumerate(clean) if l.strip() == "{"), None)
+    end = max((i for i, l in enumerate(clean) if l.strip() == "}"), default=None)
+    if start is None or end is None:
+        return []
+    blocks, i = [], start + 1
+    while i < end:
+        m = key_re.match(clean[i])
+        if not m:
+            i += 1
+            continue
+        block = [clean[i]]
+        depth = delta(clean[i])
+        i += 1
+        while i < end and depth > 0:
+            block.append(clean[i])
+            depth += delta(clean[i])
+            i += 1
+        blocks.append([m.group(1), "\n".join(block).rstrip().rstrip(",")])
+    return blocks
+
+def jsonc(text):
+    out, i, in_str, esc = [], 0, False, False
+    while i < len(text):
+        c = text[i]
+        if in_str:
+            out.append(c)
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == '"':
+                in_str = False
+            i += 1
+            continue
+        if c == '"':
+            in_str = True
+            out.append(c)
+            i += 1
+            continue
+        if text.startswith("//", i):
+            j = text.find("\n", i)
+            i = len(text) if j == -1 else j
+            continue
+        if text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            i = len(text) if j == -1 else j + 2
+            continue
+        out.append(c)
+        i += 1
+    return re.sub(r",(\s*[}\]])", r"\1", "".join(out))
+
+def write(blocks):
+    try:
+        original = open(path).read()
+    except OSError:
+        original = ""
+    lines = original.split("\n")
+    brace = next((i for i, l in enumerate(lines) if l.strip() == "{"), None)
+    if brace is None:
+        header = "{\n"
+    else:
+        first_key = next((i for i in range(brace + 1, len(lines))
+                          if key_re.match(lines[i])), len(lines))
+        preamble = "\n".join(lines[brace + 1:first_key]).strip("\n")
+        header = "\n".join(lines[:brace + 1]) + ("\n" + preamble if preamble else "") + "\n"
+    out = header + ",\n".join(b[1] for b in blocks) + "\n}\n"
+    json.loads(jsonc(out))  # never leave an unparseable menu behind
+    if out != original:
+        shutil.copy2(path, path + ".oma-gh.bak." + str(int(time.time())))
+        open(path, "w").write(out)
+    return 0
+
+blocks = load_blocks()
+
+if mode == "add":
+    key, label, description, action, icon = args
+    value = {"icon": icon, "label": label, "description": description, "action": action}
+    line = '  "%s": %s' % (key, json.dumps(value, ensure_ascii=False))
+    blocks = [b for b in blocks if b[0] != key]
+    blocks.append([key, line])
+    write(blocks)
+    print(1)
+elif mode == "remove":
+    keys = set(args)
+    removed = [b for b in blocks if b[0] in keys]
+    blocks = [b for b in blocks if b[0] not in keys]
+    if removed:
+        write(blocks)
+    print(len(removed))
+elif mode == "prune":
+    app_icon, plugin_icon, live_raw = args
+    live = {k for k in live_raw.split("\n") if k}
+    icons = ('"' + app_icon + '"', '"' + plugin_icon + '"')
+    action_re = re.compile(r'"action"\s*:\s*"(?:oma-gh|zen-gh) update ')
+    kept, removed = [], []
+    for b in blocks:
+        key, text = b
+        if (key.startswith("update.githubapps.") and action_re.search(text)
+                and any(i in text for i in icons) and key not in live):
+            removed.append(key)
+            continue
+        kept.append(b)
+    if removed:
+        write(kept)
+        for key in removed:
+            sys.stderr.write(key + "\n")
+    print(len(removed))
+else:
+    sys.exit("bad menu mode")
 PY
 }
 
-# Drop the given update.githubapps.<key> rows in one pass. Prints how many rows
-# were removed.
+add_menu_row() { menu_edit add "$1" "$2" "$3" "$4" "$5"; }
+
 remove_menu_rows() {
-  [ "$#" -gt 0 ] || { printf '0'; return 0; }
-  python3 - "$MENU_FILE" "$@" <<'PY'
-import sys, os, shutil, re
-path, keys = sys.argv[1], set(sys.argv[2:])
-try:
-    text = open(path).read()
-except OSError:
-    print(0)
-    sys.exit(0)
-line_re = re.compile(r'^\s*"((?:[^"\\]|\\.)+)"\s*:')
-out, removed = [], 0
-for ln in text.split("\n"):
-    m = line_re.match(ln)
-    if m and m.group(1) in keys:
-        removed += 1
-        continue
-    out.append(ln)
-if removed:
-    close = None
-    for i in range(len(out) - 1, -1, -1):
-        if out[i].strip() == "}":
-            close = i
-            break
-    end = close if close is not None else len(out)
-    for i in range(end - 1, -1, -1):
-        s = out[i].strip()
-        if s == "" or s.startswith("//"):
-            continue
-        if out[i].rstrip().endswith(","):
-            out[i] = out[i].rstrip()[:-1]
-        break
-    shutil.copyfile(path, path + ".github-update.bak")
-    open(path, "w").write("\n".join(out))
-print(removed)
-PY
+  [ "$#" -gt 0 ] && menu_edit remove "$@" || printf '0'
 }
 
 # Single-key form, kept for the uninstall/remove paths.
 remove_menu_row() { remove_menu_rows "${1:-}"; }
 
-# Keys zen-gh owns right now: a row for every tracked app checkout and every
-# installed plugin (the same discovery cmd_sync_menu adds rows from).
+# Keys of every row that should exist: one per tracked app and per installed
+# plugin. prune_menu_rows uses this so it can never delete a live row.
 menu_live_keys() {
   local dir path name id
   for dir in "$HOME_DIR"/*/; do
@@ -1265,71 +1382,25 @@ menu_live_keys() {
     is_link_target "$path" && continue
     [ -d "$path/.git" ] || continue
     [ -n "$(github_slug "$(origin_url "$path")")" ] || continue
-    menu_key app "$name" ""
-    printf '\n'
+    printf '%s\n' "$(menu_key app "$name" "")"
   done
   for dir in "$PLUGINS_DIR"/*/; do
     path="${dir%/}"
-    [ -d "$path" ] || continue
     [ -f "$path/manifest.json" ] || continue
     id="$(plugin_field "$path" id)"
     [ -n "$id" ] || continue
     [ "$id" = "$SELF_ID" ] && continue
-    menu_key plugin "" "$id"
-    printf '\n'
+    printf '%s\n' "$(menu_key plugin "" "$id")"
   done
 }
 
 # Drop zen-gh's own rows whose app/plugin is gone. Rows it did not generate (a
 # different icon or action, e.g. the craft-update entries) are never touched:
-# those are curated by hand. This is what clears the stale button after an app
-# or plugin is removed by something other than `zen-gh uninstall` (Omarchy's own
-# plugin manager, a manual `rm`, …). Prints how many rows were dropped.
+# those are curated by hand.
 prune_menu_rows() {
   local live
   live="$(menu_live_keys)"
-  python3 - "$MENU_FILE" "$APP_ICON" "$PLUGIN_ICON" "$live" <<'PY'
-import sys, os, shutil, re
-path, app_icon, plugin_icon, live = sys.argv[1:5]
-live = {k for k in live.split("\n") if k}
-try:
-    text = open(path).read()
-except OSError:
-    print(0)
-    sys.exit(0)
-line_re = re.compile(r'^\s*"((?:[^"\\]|\\.)+)"\s*:')
-action_re = re.compile(r'"action"\s*:\s*"zen-gh update ([^"\\]+)"')
-icons = ('"' + app_icon + '"', '"' + plugin_icon + '"')
-out, removed = [], []
-for ln in text.split("\n"):
-    m = line_re.match(ln)
-    if m:
-        key = m.group(1)
-        if (key.startswith("update.githubapps.") and action_re.search(ln)
-                and any(i in ln for i in icons) and key not in live):
-            removed.append(key)
-            continue
-    out.append(ln)
-if removed:
-    close = None
-    for i in range(len(out) - 1, -1, -1):
-        if out[i].strip() == "}":
-            close = i
-            break
-    end = close if close is not None else len(out)
-    for i in range(end - 1, -1, -1):
-        s = out[i].strip()
-        if s == "" or s.startswith("//"):
-            continue
-        if out[i].rstrip().endswith(","):
-            out[i] = out[i].rstrip()[:-1]
-        break
-    shutil.copyfile(path, path + ".github-update.bak")
-    open(path, "w").write("\n".join(out))
-    for key in removed:
-        sys.stderr.write(key + "\n")
-print(len(removed))
-PY
+  menu_edit prune "$APP_ICON" "$PLUGIN_ICON" "$live"
 }
 
 # Add a menu row for every tracked app/plugin that does not have one yet, then
@@ -1349,7 +1420,7 @@ cmd_sync_menu() {
     key="$(menu_key app "$name" "")"
     menu_has_key "$key" && continue
     label="$(prettify "$name")"
-    add_menu_row "$key" "$label" "$slug" "zen-gh update $name" "$APP_ICON" >/dev/null && added=$((added + 1))
+    add_menu_row "$key" "$label" "$slug" "oma-gh update $name" "$APP_ICON" >/dev/null && added=$((added + 1))
   done
   for dir in "$PLUGINS_DIR"/*/; do
     path="${dir%/}"
@@ -1362,7 +1433,7 @@ cmd_sync_menu() {
     menu_has_key "$key" && continue
     label="$(plugin_field "$path" name)"
     [ -n "$label" ] || label="$id"
-    add_menu_row "$key" "$label" "$id" "zen-gh update $id" "$PLUGIN_ICON" >/dev/null && added=$((added + 1))
+    add_menu_row "$key" "$label" "$id" "oma-gh update $id" "$PLUGIN_ICON" >/dev/null && added=$((added + 1))
   done
   [ "$added" -gt 0 ] && say "Added $added menu row(s)."
   pruned="$(prune_menu_rows 2>/dev/null)"
@@ -1393,7 +1464,7 @@ cmd_sync_launchers() {
 # ------------------------------------------------------------------ discovery
 # One tab-separated row for an app checkout, or non-zero if not a github repo.
 app_row() {
-  local dir="$1" src="${2:-}" remote slug name branch version commit behind build defs manifest launch
+  local dir="$1" src="${2:-}" remote slug name branch version commit behind build defs manifest launch dirty
   [ -n "$src" ] && [ -d "$src" ] && dir="$src"
   [ -d "$dir/.git" ] || return 1
   remote="$(origin_url "$dir")" || return 1
@@ -1409,14 +1480,15 @@ app_row() {
   manifest="$(manifest_version "$dir")"
   defs="$(app_defaults "$dir" "$name" | paste -sd'|' -)"
   launch="$(launch_id_for "$dir")"
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+  dirty="false"; is_dirty "$dir" && dirty="true"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
     "$name" "$dir" "$slug" "$remote" "$branch" "$version" "$commit" "$behind" \
-    "$build" "$defs" "$manifest" "app" "$name" "" "" "false" "$launch"
+    "$build" "$defs" "$manifest" "app" "$name" "" "" "false" "$launch" "$dirty"
 }
 
 # One tab-separated row for an Omarchy shell plugin in the plugins dir.
 plugin_row() {
-  local dir="$1" src="${2:-}" id label name branch remote slug version commit behind mver enabled gh_dir linked
+  local dir="$1" src="${2:-}" id label name branch remote slug version commit behind mver enabled gh_dir linked dirty
   [ -f "$dir/manifest.json" ] || return 1
   id="$(plugin_field "$dir" id)"
   [ -n "$id" ] || return 1
@@ -1442,6 +1514,7 @@ plugin_row() {
     version="$(git -C "$gh_dir" describe --tags --always 2>/dev/null)"
     commit="$(git -C "$gh_dir" rev-parse --short HEAD 2>/dev/null)"
     behind="$(behind_count "$gh_dir" "$branch")"
+    dirty="false"; is_dirty "$gh_dir" && dirty="true"
   else
     remote=""
     slug=""
@@ -1449,11 +1522,12 @@ plugin_row() {
     version="$mver"
     commit=""
     behind=0
+    dirty="false"
   fi
   enabled="$(plugin_enabled "$id")"
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
     "$name" "${src:-$dir}" "$slug" "$remote" "$branch" "$version" "$commit" "$behind" \
-    "" "" "$mver" "plugin" "$label" "$id" "$enabled" "$linked" "$id"
+    "" "" "$mver" "plugin" "$label" "$id" "$enabled" "$linked" "$id" "$dirty"
 }
 
 resolve_target() {
@@ -1509,6 +1583,7 @@ for ln in sys.stdin.read().splitlines():
         "enabled": (p[14] == "true") if len(p) > 14 else False,
         "linked": (p[15] == "true") if len(p) > 15 else False,
         "launch": p[16] if len(p) > 16 else "",
+        "dirty": (p[17] == "true") if len(p) > 17 else False,
     })
 rows.sort(key=lambda r: (r["kind"] != "app", r["name"].lower()))
 
@@ -1647,7 +1722,7 @@ cmd_add() {
     ekind="$(printf '%s' "$existing" | cut -f1)"
     epath="$(printf '%s' "$existing" | cut -f2)"
     say "already installed as $ekind: $epath"
-    die "refusing a second copy; use 'zen-gh update $(basename "$epath")'"
+    die "refusing a second copy; use 'oma-gh update $(basename "$epath")'"
   fi
 
   stage="$STATE_DIR/.stage.$$"
@@ -1706,7 +1781,13 @@ cmd_add() {
 }
 
 cmd_update() {
-  local arg="${1:-}" resolved kind path pid name out inst
+  local arg="" stash=0 a resolved kind path pid name out inst stashed=0
+  for a in "$@"; do
+    case "$a" in
+      --stash) stash=1 ;;
+      *) [ -z "$arg" ] && arg="$a" ;;
+    esac
+  done
   [ -n "$arg" ] || die "which app?"
   resolved="$(resolve_target "$arg")" || die "not tracked: $arg"
   kind="$(printf '%s' "$resolved" | cut -f1)"
@@ -1714,11 +1795,30 @@ cmd_update() {
   pid="$(printf '%s' "$resolved" | cut -f3)"
   name="$(printf '%s' "$resolved" | cut -f4)"
   say "==> $name ($path)"
+
+  # Never bury uncommitted work. Default is to refuse; --stash saves it and
+  # restores it after the pull/build, which is what a developer testing a
+  # change on top of upstream usually wants.
+  if [ -d "$path/.git" ] && is_dirty "$path"; then
+    if [ "$stash" = "1" ]; then
+      if ! out="$(git -C "$path" stash push -u -m "oma-gh update $(date -u +%Y%m%dT%H%M%SZ)" 2>&1)"; then
+        say "!! could not stash local changes for $name: $out"
+        return 1
+      fi
+      stashed=1
+      say "  stashed local changes (they will be restored)"
+    else
+      say "!! $name has local changes; commit them, or run: oma-gh update --stash $name"
+      return 1
+    fi
+  fi
+
   if [ "$kind" = "plugin" ]; then
     if [ -d "$path/.git" ]; then
       fetch_origin "$path"
       if ! out="$(git -C "$path" pull --ff-only 2>&1)"; then
         say "!! git pull failed for $name: $out"
+        [ "$stashed" = "1" ] && pop_stash "$path" "$name"
         return 1
       fi
       say "  $out"
@@ -1731,7 +1831,11 @@ cmd_update() {
     if [ -f "$path/install.sh" ] || [ -f "$path/setup.sh" ] ||
       [ -f "$path/scripts/install.sh" ] || [ -n "$(doc_command "$path" install)" ]; then
       say "-- reinstalling from $path"
-      install_app "$path" no-launcher || { say "!! install step failed for $name"; return 1; }
+      if ! install_app "$path" no-launcher; then
+        say "!! install step failed for $name"
+        [ "$stashed" = "1" ] && pop_stash "$path" "$name"
+        return 1
+      fi
     fi
     # Keep an enabled plugin enabled after the update; a disabled one stays off.
     inst="$PLUGINS_DIR/$pid"
@@ -1745,12 +1849,14 @@ cmd_update() {
     else
       rescan_plugins
     fi
+    [ "$stashed" = "1" ] && pop_stash "$path" "$name"
     say "==> $name done"
     return 0
   fi
   fetch_origin "$path"
   if ! out="$(git -C "$path" pull --ff-only 2>&1)"; then
     say "!! git pull failed for $name: $out"
+    [ "$stashed" = "1" ] && pop_stash "$path" "$name"
     return 1
   fi
   case "$out" in
@@ -1759,17 +1865,27 @@ cmd_update() {
       ;;
     *)
       say "  pulled: $out"
-      build_app "$path" || { say "!! build failed for $name"; return 1; }
+      if ! build_app "$path"; then
+        say "!! build failed for $name"
+        [ "$stashed" = "1" ] && pop_stash "$path" "$name"
+        return 1
+      fi
       ;;
   esac
   # Keep the launcher button pointing at the rebuilt binary, and create it for
   # checkouts that were installed before launcher entries existed.
   install_launcher_entry "$path"
+  [ "$stashed" = "1" ] && pop_stash "$path" "$name"
   say "==> $name done"
 }
 
 cmd_update_all() {
-  local dir path name behind branch updated=0 failed=0
+  local stash=0 a dir path name behind branch updated=0 failed=0 skipped=0
+  for a in "$@"; do
+    case "$a" in
+      --stash) stash=1 ;;
+    esac
+  done
   for dir in "$HOME_DIR"/*/ "$PLUGINS_DIR"/*/; do
     path="${dir%/}"
     name="$(basename "$path")"
@@ -1785,10 +1901,15 @@ cmd_update_all() {
       say "-- $name is up to date; skipping"
       continue
     fi
-    if cmd_update "$name"; then
-      updated=$((updated + 1))
+    if is_dirty "$path" && [ "$stash" != "1" ]; then
+      say "-- $name has local changes; skipping (use --stash to save and restore them)"
+      skipped=$((skipped + 1))
+      continue
+    fi
+    if [ "$stash" = "1" ]; then
+      cmd_update --stash "$name" && updated=$((updated + 1)) || failed=$((failed + 1))
     else
-      failed=$((failed + 1))
+      cmd_update "$name" && updated=$((updated + 1)) || failed=$((failed + 1))
     fi
   done
   # Linked source folders update through their tracked name, so a linked plugin
@@ -1803,15 +1924,74 @@ cmd_update_all() {
         say "-- $name is up to date; skipping"
         continue
       fi
-      if cmd_update "$name"; then
-        updated=$((updated + 1))
+      if is_dirty "$path" && [ "$stash" != "1" ]; then
+        say "-- $name has local changes; skipping (use --stash to save and restore them)"
+        skipped=$((skipped + 1))
+        continue
+      fi
+      if [ "$stash" = "1" ]; then
+        cmd_update --stash "$name" && updated=$((updated + 1)) || failed=$((failed + 1))
       else
-        failed=$((failed + 1))
+        cmd_update "$name" && updated=$((updated + 1)) || failed=$((failed + 1))
       fi
     done <"$LINKS_FILE"
   fi
-  say "==> $updated updated, $failed failed"
+  say "==> $updated updated, $failed failed, $skipped skipped (local changes)"
   [ "$failed" -eq 0 ]
+}
+
+# The installed plugin's own release check. Unauthenticated GitHub API, short
+# timeout, and a quiet failure when offline: this is a hint, never a blocker.
+cmd_self_check() {
+  local current json
+  current="$(plugin_field "$PLUGINS_DIR/$SELF_ID" version)"
+  [ -n "$current" ] || current="0.0.0"
+  json=""
+  if command -v curl >/dev/null 2>&1; then
+    json="$(curl -fsSL --max-time 8 \
+      -H 'Accept: application/vnd.github+json' \
+      -H 'User-Agent: oma-gh' \
+      "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null)" || json=""
+  fi
+  OMA_GH_LATEST_JSON="$json" python3 - "$current" "$REPO" <<'PY'
+import json, os, sys
+current, repo = sys.argv[1], sys.argv[2]
+try:
+    data = json.loads(os.environ.get("OMA_GH_LATEST_JSON", ""))
+except Exception:
+    data = {}
+
+def version(value):
+    parts = []
+    for piece in str(value or "").strip().lstrip("vV").split("."):
+        digits = ""
+        for ch in piece:
+            if ch.isdigit():
+                digits += ch
+            else:
+                break
+        parts.append(int(digits or 0))
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts[:3])
+
+latest = str(data.get("tag_name") or "").lstrip("vV")
+print(json.dumps({
+    "current": current,
+    "latest": latest,
+    "url": data.get("html_url") or ("https://github.com/%s/releases/latest" % repo),
+    "available": bool(latest) and version(latest) > version(current),
+}))
+PY
+}
+
+cmd_get_option() { option_get "${1:-}"; }
+
+cmd_set_option() {
+  local key="${1:-}" value="${2:-}"
+  [ -n "$key" ] || die "usage: oma-gh set-option <key> <value>"
+  option_set "$key" "$value"
+  printf '%s=%s\n' "$key" "$value"
 }
 
 cmd_install() {
@@ -1857,7 +2037,7 @@ cmd_unignore() {
 # folder is a checkout) instead of looking for a checkout under $HOME.
 cmd_link() {
   local name="${1:-}" target="${2:-}" abs key tmp
-  [ -n "$name" ] && [ -n "$target" ] || die "usage: zen-gh link <name> <folder>"
+  [ -n "$name" ] && [ -n "$target" ] || die "usage: oma-gh link <name> <folder>"
   [ -d "$target" ] || die "not a folder: $target"
   abs="$(cd "$target" && pwd -P)" || die "cannot read: $target"
   key="$(canonical_name "$name")"
@@ -1949,7 +2129,7 @@ cmd_launch() {
 }
 
 cmd_remove() {
-  local arg="${1:-}" resolved kind path pid name inst
+  local arg="${1:-}" resolved kind path pid name
   [ -n "$arg" ] || die "which app?"
   resolved="$(resolve_target "$arg")" || die "not tracked: $arg"
   kind="$(printf '%s' "$resolved" | cut -f1)"
@@ -1957,15 +2137,10 @@ cmd_remove() {
   pid="$(printf '%s' "$resolved" | cut -f3)"
   name="$(printf '%s' "$resolved" | cut -f4)"
   say "==> Removing $name"
+  # "remove" means forget/hide, never delete: an app keeps its checkout and a
+  # plugin stays installed and enabled. Full removal is `oma-gh uninstall`.
   if [ "$kind" = "plugin" ]; then
-    # A linked plugin resolves to its source folder; remove the installed copy,
-    # never the folder that holds the source.
-    inst="$PLUGINS_DIR/$pid"
-    if [ -e "$inst" ] || [ -L "$inst" ]; then
-      remove_plugin "$inst" "$pid"
-    else
-      remove_plugin "$path" "$pid"
-    fi
+    say "-- hidden from this list; the plugin stays installed (use 'oma-gh uninstall $name' to remove it)"
   else
     deactivate_defaults "$path" "$name"
   fi
@@ -2073,7 +2248,7 @@ cmd_uninstall() {
   fi
   say "  • remove its row from the Omarchy menu"
 
-  if [ "$assume" != "1" ] && [ "${ZENGH_YES:-}" != "1" ]; then
+  if [ "$assume" != "1" ] && [ "${OMA_GH_YES:-}" != "1" ]; then
     if [ -t 0 ]; then
       printf 'Proceed? [y/N] ' >&2
       read -r ans
@@ -2095,7 +2270,7 @@ cmd_uninstall() {
     esac
   else
     if [ "$path" != "$HOME_DIR/$name" ] && [ -n "$(link_for "$name")" ]; then
-      die "refusing: '$name' is linked to $path; run 'zen-gh unlink $name' first"
+      die "refusing: '$name' is linked to $path; run 'oma-gh unlink $name' first"
     fi
     # The repo's own documented uninstall step runs before the checkout goes
     # away, so anything its installer registered is removed the documented way.
@@ -2106,7 +2281,7 @@ cmd_uninstall() {
     fi
     say "  deleting $path"
     rm -rf -- "$path"
-    # Entries made after the install snapshot (e.g. by `zen-gh launcher`, or by a
+    # Entries made after the install snapshot (e.g. by `oma-gh launcher`, or by a
     # later update) are not in the transaction, so take them away explicitly.
     remove_launcher_entry "$path"
   fi
@@ -2124,8 +2299,11 @@ cmd_uninstall() {
 case "${1:-list-json}" in
   list-json)  shift; cmd_list "$@" ;;
   add)        shift; cmd_add "$@" ;;
-  update)     shift; cmd_update "${1:-}" ;;
-  update-all) shift; cmd_update_all ;;
+  update)     shift; cmd_update "$@" ;;
+  update-all) shift; cmd_update_all "$@" ;;
+  self-check) shift; cmd_self_check ;;
+  get-option) shift; cmd_get_option "${1:-}" ;;
+  set-option) shift; cmd_set_option "${1:-}" "${2:-}" ;;
   install)    shift; cmd_install "${1:-}" ;;
   defaults)   shift; cmd_defaults "${1:-}" ;;
   remove)     shift; cmd_remove "${1:-}" ;;
