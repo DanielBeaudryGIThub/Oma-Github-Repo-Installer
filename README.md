@@ -23,8 +23,11 @@ dashboard:
   menu row. A project is installed once: a repo already present as a checkout or
   as an Omarchy plugin is refused (and shown once in the list).
 - **Launch from the panel** — a ▶ button on each app opens it (and opens a
-  plugin's panel); the plugin keeps every app's launcher entry in the menu
-  alive, creating it if it is missing.
+  plugin's panel). A checkout of an installed plugin also points at that
+  plugin's panel, so its ▶ button works even without a built binary.
+- **Launcher entries for plugins** — every installed plugin gets a desktop
+  entry that opens its panel from the app menu, kept in sync on install,
+  update, and refresh; uninstall removes it.
 - **Follows the repo's own instructions** — before installing it reads the
   project's README/INSTALL docs and runs the documented command it can verify
   (`./install.sh`, `make install`, `cargo install --path …`, …). Removal runs

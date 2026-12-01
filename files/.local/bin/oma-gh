@@ -660,6 +660,65 @@ PY
   say "  launcher entry: $id"
 }
 
+# Plugins have no built binary, so the regular launcher helper skips them.
+# Give every installed plugin a desktop entry that opens its panel, so it can
+# be launched from the app menu like any other app.
+install_plugin_launcher_entry() {
+  local dir="$1" id="${2:-}" label out icon
+  [ -f "$dir/manifest.json" ] || return 0
+  [ -n "$id" ] || id="$(plugin_field "$dir" id)"
+  [ -n "$id" ] || return 0
+  label="$(plugin_field "$dir" name)"
+  [ -n "$label" ] || label="$id"
+  out="$HOME_DIR/.local/share/applications/$id.desktop"
+  if [ -e "$out" ] && ! grep -q "^X-OmaGithubPlugin=$id$" "$out" 2>/dev/null; then
+    say "  $out already exists (not made by this plugin); leaving it"
+    return 0
+  fi
+  icon="$(repo_icon "$dir" 2>/dev/null)" || icon=""
+  if [ -z "$icon" ]; then
+    icon="$(installed_icon_path "$label" 2>/dev/null)" || icon=""
+  fi
+  mkdir -p "$(dirname "$out")"
+  python3 - "$out" "$id" "$label" "$icon" <<'PY'
+import sys
+out, pid, label, icon = sys.argv[1:5]
+lines = [
+    "[Desktop Entry]",
+    "Type=Application",
+    "Name=" + label,
+    "Comment=Open the " + label + " panel in Omarchy",
+    "Exec=oma-gh launch " + pid,
+    "Terminal=false",
+    "Categories=System;Utility;",
+    "X-OmaGithubRepoInstaller=true",
+    "X-OmaGithubPlugin=" + pid,
+]
+if icon:
+    lines.append("Icon=" + icon)
+open(out, "w").write("\n".join(lines) + "\n")
+PY
+  command -v update-desktop-database >/dev/null 2>&1 &&
+    update-desktop-database "$HOME_DIR/.local/share/applications" >/dev/null 2>&1
+  say "  plugin launcher entry: $id.desktop"
+}
+
+remove_plugin_launcher_entry() {
+  local pid="$1" f removed=0
+  [ -n "$pid" ] || return 0
+  for f in "$HOME_DIR"/.local/share/applications/*.desktop; do
+    [ -f "$f" ] || continue
+    grep -q "^X-OmaGithubPlugin=$pid$" "$f" || continue
+    rm -f "$f"
+    removed=$((removed + 1))
+    say "  removed $(basename "$f")"
+  done
+  command -v update-desktop-database >/dev/null 2>&1 &&
+    update-desktop-database "$HOME_DIR/.local/share/applications" >/dev/null 2>&1
+  [ "$removed" -eq 0 ] || true
+  return 0
+}
+
 remove_launcher_entry() {
   local dir="$1" f removed=0
   [ -n "$dir" ] || return 0
@@ -702,6 +761,31 @@ if isinstance(val, (dict, list)):
 else:
     print(val if val is not None else "")
 PY
+}
+
+# Normalize a name for matching a checkout to an installed plugin:
+# "OmaPenDriver" and "oma-pen-driver" are the same project.
+normalize_name() {
+  printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -cd '[:alnum:]'
+}
+
+# Id of the installed plugin that corresponds to a checkout, if any.
+# Such a checkout has no built binary of its own, so its play button should
+# open the plugin's panel instead of being disabled for lack of a launcher.
+plugin_for_app() {
+  local dir="$1" key id label pdir
+  key="$(normalize_name "$(basename "$dir")")"
+  [ -n "$key" ] || return 1
+  for pdir in "$PLUGINS_DIR"/*/; do
+    [ -f "${pdir%/}/manifest.json" ] || continue
+    id="$(plugin_field "${pdir%/}" id)"
+    [ "$(normalize_name "$id")" = "$key" ] && { printf '%s' "$id"; return 0; }
+    label="$(plugin_field "${pdir%/}" name)"
+    [ -n "$label" ] && [ "$(normalize_name "$label")" = "$key" ] && {
+      printf '%s' "$id"; return 0
+    }
+  done
+  return 1
 }
 
 # A repo is an Omarchy shell plugin when its manifest carries the plugin shape.
@@ -1458,6 +1542,12 @@ cmd_sync_launchers() {
     [ -n "$src" ] && [ -d "$src/.git" ] || src=""
     install_launcher_entry "${src:-$path}" >/dev/null 2>&1
   done
+  # Plugins have no binary, so the checkout loop above skips them. Make sure
+  # every installed plugin still has a launcher entry that opens its panel.
+  for dir in "$PLUGINS_DIR"/*/; do
+    [ -f "${dir%/}/manifest.json" ] || continue
+    install_plugin_launcher_entry "${dir%/}" >/dev/null 2>&1
+  done
   return 0
 }
 
@@ -1480,6 +1570,11 @@ app_row() {
   manifest="$(manifest_version "$dir")"
   defs="$(app_defaults "$dir" "$name" | paste -sd'|' -)"
   launch="$(launch_id_for "$dir")"
+  if [ -z "$launch" ]; then
+    # A checkout of an installed plugin (e.g. OmaPenDriver) has no binary of
+    # its own: let its play button open the installed plugin's panel.
+    launch="$(plugin_for_app "$dir")" || launch=""
+  fi
   dirty="false"; is_dirty "$dir" && dirty="true"
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
     "$name" "$dir" "$slug" "$remote" "$branch" "$version" "$commit" "$behind" \
@@ -1754,6 +1849,7 @@ cmd_add() {
     fi
     enable_plugin "$target" "$id"
     rc=$?
+    install_plugin_launcher_entry "$target" "$id"
     say "Installed Omarchy plugin '$id'."
     [ "$rc" -eq 0 ] || return 1
     return 0
@@ -1846,6 +1942,7 @@ cmd_update() {
       else
         rescan_plugins
       fi
+      install_plugin_launcher_entry "$inst" "$pid"
     else
       rescan_plugins
     fi
@@ -2011,6 +2108,7 @@ cmd_install() {
     inst="$PLUGINS_DIR/$pid"
     [ -d "$inst" ] || [ -L "$inst" ] || inst="$path"
     enable_plugin "$inst" "$pid" || true
+    install_plugin_launcher_entry "$inst" "$pid"
     return 0
   fi
   install_app "$path"
@@ -2097,11 +2195,17 @@ cmd_defaults() {
 }
 
 cmd_launcher() {
-  local arg="${1:-}" resolved path
+  local arg="${1:-}" resolved kind path pid
   [ -n "$arg" ] || die "which app?"
   resolved="$(resolve_target "$arg")" || die "not tracked: $arg"
+  kind="$(printf '%s' "$resolved" | cut -f1)"
   path="$(printf '%s' "$resolved" | cut -f2)"
-  install_launcher_entry "$path"
+  pid="$(printf '%s' "$resolved" | cut -f3)"
+  if [ "$kind" = "plugin" ]; then
+    install_plugin_launcher_entry "$path" "$pid"
+  else
+    install_launcher_entry "$path"
+  fi
 }
 
 cmd_launch() {
@@ -2116,6 +2220,14 @@ cmd_launch() {
     # Summon (not toggle): clicking a plugin's play button from inside this
     # panel must open that plugin's panel, never close the one already open.
     omarchy-shell shell summon "$id" '{}' || true
+    return 0
+  fi
+  # A checkout of an installed plugin has no built binary to launch: open the
+  # plugin's panel instead, so its play button does what the user expects.
+  plugin_id="$(plugin_for_app "$path")" || plugin_id=""
+  if [ -n "$plugin_id" ]; then
+    say "==> Opening $arg ($plugin_id)"
+    omarchy-shell shell summon "$plugin_id" '{}' || true
     return 0
   fi
   # Make sure there is a menu entry first (a checkout installed before this
@@ -2160,6 +2272,7 @@ remove_plugin() {
     target="$PLUGINS_DIR/$id"
   fi
   [ -e "$target" ] || [ -L "$target" ] || { say "  '$id' is not installed"; return 0; }
+  remove_plugin_launcher_entry "$id"
 
   # 1. Run the repo's documented uninstall step while its files still exist, so
   #    whatever the author says must be reverted (services, defaults, symlinks)
