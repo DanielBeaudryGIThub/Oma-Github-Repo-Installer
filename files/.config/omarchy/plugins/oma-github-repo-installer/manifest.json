@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "oma-github-repo-installer",
   "name": "Oma-Github-Repo-Installer",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "author": "DanielBeaudryGIThub",
   "license": "MIT",
   "description": "A rabbit in the bar: auto-discovers your local GitHub checkouts, tracks their versions, safely updates them (stashing local edits on request), and installs new projects from a URL. Warns when a newer release of itself is available.",

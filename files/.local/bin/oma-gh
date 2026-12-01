@@ -2113,7 +2113,9 @@ cmd_launch() {
   if [ "$kind" = "plugin" ]; then
     id="$(printf '%s' "$resolved" | cut -f3)"
     say "==> Opening $arg"
-    omarchy-shell shell toggle "$id" || true
+    # Summon (not toggle): clicking a plugin's play button from inside this
+    # panel must open that plugin's panel, never close the one already open.
+    omarchy-shell shell summon "$id" '{}' || true
     return 0
   fi
   # Make sure there is a menu entry first (a checkout installed before this
